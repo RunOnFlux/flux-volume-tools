@@ -5,6 +5,7 @@ package container
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -60,19 +61,32 @@ func copyVolume(t *testing.T, source, destination string) outcome {
 
 // The image's own tools cannot write an xattr or an ACL, and an app's data has
 // both. The seeding image adds the tools to set and read them; it runs with
-// docker's default capabilities, as an app's own container does.
-var seedImageOnce sync.Once
+// docker's default capabilities, as an app's own container does. It is built for
+// the platform of the image under test, which need not be the host's, and a
+// failed build fails every test that needs it.
+var (
+	seedImageOnce sync.Once
+	seedImageErr  error
+)
 
 func seedImage(t *testing.T) string {
 	t.Helper()
 	const name = "flux-volume-tools-seed:test"
 	seedImageOnce.Do(func() {
-		build := exec.Command("docker", "build", "-q", "-t", name, "-")
+		platform, err := exec.Command("docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image()).Output()
+		if err != nil {
+			seedImageErr = fmt.Errorf("could not read the platform of %s: %v", image(), err)
+			return
+		}
+		build := exec.Command("docker", "build", "-q", "--platform", strings.TrimSpace(string(platform)), "-t", name, "-")
 		build.Stdin = strings.NewReader("FROM " + image() + "\nRUN apk add --no-cache attr acl\n")
 		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("could not build the seeding image: %v\n%s", err, out)
+			seedImageErr = fmt.Errorf("could not build the seeding image: %v\n%s", err, out)
 		}
 	})
+	if seedImageErr != nil {
+		t.Fatal(seedImageErr)
+	}
 	return name
 }
 
