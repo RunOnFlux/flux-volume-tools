@@ -54,6 +54,12 @@ func TestToolchainIsTheExpectedImplementation(t *testing.T) {
 			why:     "the Contract names it, so something has to hold the image to it",
 		},
 		{
+			name:    "rsync keeps ACLs and xattrs",
+			command: "rsync --version | grep -qw ACLs && rsync --version | grep -qw xattrs && echo rsync-keeps-both",
+			want:    "rsync-keeps-both",
+			why:     "copying a volume into a smaller one has to keep both, and an rsync built without them drops them silently",
+		},
+		{
 			name:    "zip is present",
 			command: "command -v zip",
 			want:    "zip",
