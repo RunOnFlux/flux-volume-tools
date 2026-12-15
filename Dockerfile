@@ -46,7 +46,11 @@ FROM alpine:3.24
 #
 # coreutils is installed for GNU cp/mv semantics throughout. busybox does implement
 # -T, so this one is about predictable behaviour rather than a missing flag.
-RUN apk add --no-cache coreutils tar zip unzip
+#
+# rsync copies a volume into another while its app runs, pass after pass, and once
+# more with the app stopped: FluxOS shrinks a volume that way. It keeps owners,
+# modes, hard links, ACLs, xattrs and holes, and a pass rewrites only what changed.
+RUN apk add --no-cache coreutils tar zip unzip rsync
 
 # Runs a command into a staging directory - or writes the caller's own stream
 # into one - and publishes the result with an atomic rename, so an operation that

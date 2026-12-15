@@ -44,6 +44,21 @@ Extraction is the mirror image: archive-recorded uids and modes are
 attacker-supplied, so FluxOS runs `tar --no-same-owner --no-same-permissions` to
 ignore them, and extracted files land `0:0` whatever the archive claims.
 
+### Copying one volume into another
+
+FluxOS shrinks a volume by copying it into a smaller one: passes while the app
+runs, and a last one with it stopped. That container is configured as above but
+mounts two volumes: the old one **read-only** at `/s`, the new one at `/d`. It runs
+
+```
+rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/
+```
+
+which keeps owners (as numbers), modes including setuid and setgid, hard links,
+ACLs, xattrs and holes; deletes what the old volume no longer holds; and rewrites a
+changed file where it is, so a big file needs no second copy's room. The same three
+capabilities suffice.
+
 A second benefit: FluxOS must hold `/var/run/docker.sock` to function at all, so
 routing filesystem work through Docker adds no new privilege — whereas running
 `sudo cp` on the host requires sudoers rules that the planned demotion of FluxOS to
@@ -256,6 +271,7 @@ The image guarantees these binaries, with GNU / Info-ZIP semantics:
 | `unzip` | `unzip` | busybox's applet has no zip64, capping archives at 4 GB |
 | `zip` | `zip` | busybox has no zip applet at all |
 | `gzip` | busybox | applet is sufficient |
+| `rsync` | `rsync` | no busybox applet; built with ACL and xattr support |
 
 `mv` is guaranteed but never driven: a move is a publish whose source is already
 the result, so `flux-op` renames rather than running anything. It is in the

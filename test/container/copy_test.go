@@ -1,0 +1,172 @@
+//go:build docker
+
+package container
+
+import (
+	"bytes"
+	"errors"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Copying one volume into another, as FluxOS shrinks a volume: the old volume
+// read-only at /s, the new one at /d, in a container configured as the executor
+// configures every container it runs. The command is the one FluxOS runs, for
+// every pass while the app runs and once more with it stopped.
+const copyCommand = `rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/`
+
+func copyConfig(source, destination string) []string {
+	config := executorConfig(destination)
+	for index, arg := range config {
+		if arg == destination+":/work" {
+			config[index] = destination + ":/d"
+		}
+		if arg == "/work" {
+			config[index] = "/d"
+		}
+	}
+	return append(config, "--volume", source+":/s:ro")
+}
+
+func run(t *testing.T, argv []string) outcome {
+	t.Helper()
+	cmd := exec.Command("docker", append([]string{"run"}, argv...)...)
+	var combined bytes.Buffer
+	cmd.Stdout = &combined
+	cmd.Stderr = &combined
+	err := cmd.Run()
+	result := outcome{output: combined.String()}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("could not run the container: %v\n%s", err, result.output)
+		}
+		result.exit = exitErr.ExitCode()
+	}
+	return result
+}
+
+func copyVolume(t *testing.T, source, destination string) outcome {
+	t.Helper()
+	argv := append(copyConfig(source, destination), image(), "sh", "-c", copyCommand+`; echo "RSYNC_EXIT=$?"`)
+	result := run(t, argv)
+	if !strings.Contains(result.output, "RSYNC_EXIT=0") {
+		t.Fatalf("the copy failed:\n%s", result.output)
+	}
+	return result
+}
+
+// The image's own tools cannot write an xattr or an ACL, and an app's data has
+// both. The seeding image adds the tools to set and read them; it runs with
+// docker's default capabilities, as an app's own container does.
+var seedImageOnce sync.Once
+
+func seedImage(t *testing.T) string {
+	t.Helper()
+	const name = "flux-volume-tools-seed:test"
+	seedImageOnce.Do(func() {
+		build := exec.Command("docker", "build", "-q", "-t", name, "-")
+		build.Stdin = strings.NewReader("FROM " + image() + "\nRUN apk add --no-cache attr acl\n")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("could not build the seeding image: %v\n%s", err, out)
+		}
+	})
+	return name
+}
+
+// asApp runs a script with docker's default capabilities, source at /s and,
+// when given, destination at /d.
+func asApp(t *testing.T, source, destination, script string) string {
+	t.Helper()
+	argv := []string{"--rm", "--volume", source + ":/s"}
+	if destination != "" {
+		argv = append(argv, "--volume", destination+":/d")
+	}
+	argv = append(argv, seedImage(t), "sh", "-ec", script)
+	result := run(t, argv)
+	if result.exit != 0 {
+		t.Fatalf("script failed (exit %d):\n%s\n%s", result.exit, script, result.output)
+	}
+	return result.output
+}
+
+// Everything a volume holds that a copy must keep, one line per entry, readable
+// the same way from either side.
+const describe = `
+cd "$1"
+find . -mindepth 1 ! -path './lost+found*' -printf '%p %y %U:%G %m %n %s %l\n' | sort
+getfattr -R -d -m - --absolute-names . 2>/dev/null | grep -v '^$' | sort
+getfacl -R -p . 2>/dev/null | grep -v '^#' | grep -v '^$' | sort
+`
+
+const appData = `
+cd /s
+printf 'owned by www-data\n' > web.txt; chown 33:33 web.txt; chmod 0640 web.txt
+ln web.txt web-link.txt
+ln -s web.txt web-symlink
+mkdir shared; chown 1000:1000 shared; chmod 2775 shared
+printf 'in a setgid folder\n' > shared/inside; chown 1000:1000 shared/inside
+printf 'setuid\n' > runner; chmod 4755 runner
+setfattr -n user.flux -v kept web.txt
+printf 'acl\n' > acl.txt; setfacl -m u:1234:r acl.txt
+truncate -s 64M holes.db; printf 'tail' >> holes.db
+mkfifo pipe
+mkdir empty
+`
+
+func TestCopyKeepsWhatAnAppVolumeHolds(t *testing.T) {
+	source, destination := volumeDir(t), volumeDir(t)
+	asApp(t, source, "", appData)
+
+	copyVolume(t, source, destination)
+
+	want := asApp(t, source, "", "set -- /s\n"+describe)
+	got := asApp(t, destination, "", "set -- /s\n"+describe)
+	if got != want {
+		t.Errorf("the copy differs from the volume\nvolume:\n%s\ncopy:\n%s", want, got)
+	}
+
+	links := asApp(t, destination, "", `stat -c %i /s/web.txt /s/web-link.txt | uniq | wc -l`)
+	if strings.TrimSpace(lastLine(links)) != "1" {
+		t.Errorf("a hard link became two files:\n%s", links)
+	}
+
+	// 64 MiB of hole and four bytes: the copy holds a block or two, not the hole.
+	used := asApp(t, destination, "", `du -k /s/holes.db | cut -f1`)
+	if kib := strings.TrimSpace(lastLine(used)); len(kib) > 3 {
+		t.Errorf("the sparse file takes %s KiB in the copy", kib)
+	}
+}
+
+// A later pass makes the copy match the volume again: what went is removed, what
+// is new arrives, and a changed file is rewritten where it is.
+func TestCopyAgainCatchesUp(t *testing.T) {
+	source, destination := volumeDir(t), volumeDir(t)
+	asApp(t, source, "", `cd /s; printf 'first\n' > kept.txt; printf 'old\n' > gone.txt; mkdir dir; printf 'x\n' > dir/f`)
+	copyVolume(t, source, destination)
+	before := lastLine(asApp(t, destination, "", `stat -c %i /s/kept.txt`))
+
+	asApp(t, source, "", `cd /s; sleep 1; printf 'second\n' > kept.txt; rm gone.txt; rm -r dir; printf 'new\n' > new.txt`)
+	copyVolume(t, source, destination)
+
+	want := asApp(t, source, "", "set -- /s\n"+describe+"\ncat /s/kept.txt")
+	got := asApp(t, destination, "", "set -- /s\n"+describe+"\ncat /s/kept.txt")
+	if got != want {
+		t.Errorf("the second pass left the copy different\nvolume:\n%s\ncopy:\n%s", want, got)
+	}
+	if after := lastLine(asApp(t, destination, "", `stat -c %i /s/kept.txt`)); after != before {
+		t.Errorf("kept.txt was replaced (inode %s, then %s), not rewritten in place", before, after)
+	}
+}
+
+// The copy reads the old volume and nothing else: it cannot write there.
+func TestCopyCannotWriteTheOldVolume(t *testing.T) {
+	source, destination := volumeDir(t), volumeDir(t)
+	argv := append(copyConfig(source, destination), image(), "sh", "-c", `touch /s/written; echo "TOUCH_EXIT=$?"`)
+	result := run(t, argv)
+	if strings.Contains(result.output, "TOUCH_EXIT=0") {
+		t.Errorf("the copy wrote to the old volume:\n%s", result.output)
+	}
+}
