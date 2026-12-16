@@ -35,7 +35,9 @@ func copyConfig(source, destination string) []string {
 			config[index] = "/d"
 		}
 	}
-	return append(config, "--volume", source+":/s:ro")
+	// FSETID keeps a setgid bit on a folder whose group is not the copier's; the
+	// kernel clears it otherwise.
+	return append(config, "--cap-add", "FSETID", "--volume", source+":/s:ro")
 }
 
 func run(t *testing.T, argv []string) outcome {
