@@ -272,6 +272,7 @@ The image guarantees these binaries, with GNU / Info-ZIP semantics:
 | `zip` | `zip` | busybox has no zip applet at all |
 | `gzip` | busybox | applet is sufficient |
 | `rsync` | `rsync` | no busybox applet; built with ACL and xattr support |
+| `find` | `findutils` | busybox's applet has no `-cmin`, which picks what a copy's last pass compares |
 
 `mv` is guaranteed but never driven: a move is a publish whose source is already
 the result, so `flux-op` renames rather than running anything. It is in the
