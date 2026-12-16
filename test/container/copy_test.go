@@ -18,6 +18,13 @@ import (
 // every pass while the app runs and once more with it stopped.
 const copyCommand = `rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/`
 
+// The pass FluxOS makes with the app stopped: the copy again, then every file whose
+// inode changed in the last $1 minutes compared byte for byte.
+const lastPassCommand = `set -o pipefail
+` + copyCommand + ` || exit $?
+cd /s
+find . -xdev -type f -cmin "-$1" -print0 | rsync -aHAX --numeric-ids --delete --inplace --sparse -x --checksum --from0 --files-from=- /s/ /d/`
+
 func copyConfig(source, destination string) []string {
 	config := executorConfig(destination)
 	for index, arg := range config {
@@ -28,7 +35,9 @@ func copyConfig(source, destination string) []string {
 			config[index] = "/d"
 		}
 	}
-	return append(config, "--volume", source+":/s:ro")
+	// FSETID keeps a setgid bit on a folder whose group is not the copier's; the
+	// kernel clears it otherwise.
+	return append(config, "--cap-add", "FSETID", "--volume", source+":/s:ro")
 }
 
 func run(t *testing.T, argv []string) outcome {
@@ -182,5 +191,31 @@ func TestCopyCannotWriteTheOldVolume(t *testing.T) {
 	result := run(t, argv)
 	if strings.Contains(result.output, "TOUCH_EXIT=0") {
 		t.Errorf("the copy wrote to the old volume:\n%s", result.output)
+	}
+}
+
+// A file rewritten at its old size with its modification time put back (cp -p,
+// touch -r, a restore) looks unchanged to a copy pass; the last pass copies it.
+func TestLastPassCopiesARewriteThatKeepsItsModificationTime(t *testing.T) {
+	source, destination := volumeDir(t), volumeDir(t)
+	asApp(t, source, "", `head -c 4096 /dev/urandom > /s/same; touch -d '2026-01-01 00:00' /s/same`)
+	copyVolume(t, source, destination)
+
+	asApp(t, source, "", `touch -r /s/same /tmp/ref; head -c 4096 /dev/urandom > /tmp/new; cat /tmp/new > /s/same; touch -r /tmp/ref /s/same`)
+	sum := func(dir string) string { return lastLine(asApp(t, dir, "", `md5sum < /s/same`)) }
+	rewritten := sum(source)
+
+	copyVolume(t, source, destination)
+	if sum(destination) == rewritten {
+		t.Fatal("fixture: a copy pass already copied the rewrite, so this test cannot tell the last pass apart")
+	}
+
+	argv := append(copyConfig(source, destination), image(), "sh", "-c", lastPassCommand+`
+echo "LAST_PASS_EXIT=$?"`, "last", "2")
+	if result := run(t, argv); !strings.Contains(result.output, "LAST_PASS_EXIT=0") {
+		t.Fatalf("the last pass failed:\n%s", result.output)
+	}
+	if got := sum(destination); got != rewritten {
+		t.Errorf("the last pass left the copy at %s, the volume holds %s", got, rewritten)
 	}
 }

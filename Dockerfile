@@ -50,7 +50,11 @@ FROM alpine:3.24
 # rsync copies a volume into another while its app runs, pass after pass, and once
 # more with the app stopped: FluxOS shrinks a volume that way. It keeps owners,
 # modes, hard links, ACLs, xattrs and holes, and a pass rewrites only what changed.
-RUN apk add --no-cache coreutils tar zip unzip rsync
+#
+# findutils picks what that last pass compares byte for byte: every file whose
+# inode changed since the pass before (-cmin). busybox find has only -mmin, and an
+# app can set a file's modification time back; it cannot set the change time back.
+RUN apk add --no-cache coreutils tar zip unzip rsync findutils
 
 # Runs a command into a staging directory - or writes the caller's own stream
 # into one - and publishes the result with an atomic rename, so an operation that

@@ -60,6 +60,12 @@ func TestToolchainIsTheExpectedImplementation(t *testing.T) {
 			why:     "copying a volume into a smaller one has to keep both, and an rsync built without them drops them silently",
 		},
 		{
+			name:    "find is GNU findutils",
+			command: "find --version 2>&1",
+			want:    "GNU findutils",
+			why:     "a copy's last pass picks files by -cmin, which busybox's applet does not have",
+		},
+		{
 			name:    "zip is present",
 			command: "command -v zip",
 			want:    "zip",
